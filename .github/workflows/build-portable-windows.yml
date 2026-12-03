@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
   push:
     tags:
-      - 'v*'
+      - "v*"
 
 jobs:
   build:
@@ -18,22 +18,26 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
-          architecture: 'x64'
+          python-version: "3.11"
+          architecture: "x64"
 
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
 
       - name: Bundle FFmpeg
         shell: pwsh
-        run: python -c "import imageio_ffmpeg,shutil; shutil.copy2(imageio_ffmpeg.get_ffmpeg_exe(), 'ffmpeg.exe')"
+        run: |
+          python -c "import imageio_ffmpeg, shutil; shutil.copy2(imageio_ffmpeg.get_ffmpeg_exe(), 'ffmpeg.exe')"
 
       - name: Build portable folder
-        run: python -m PyInstaller --noconfirm --clean --windowed --onedir --name DramaShortsStudio --add-binary "ffmpeg.exe;." --collect-all numpy --collect-all cv2 --collect-all PySide6 main.py
+        shell: pwsh
+        run: |
+          python -m PyInstaller --noconfirm --clean --windowed --onedir --name DramaShortsStudio --add-binary "ffmpeg.exe;." --collect-all numpy --collect-all cv2 --collect-all PySide6 main.py
 
       - name: Create portable ZIP
         shell: pwsh
-        run: Compress-Archive -Path dist/DramaShortsStudio -DestinationPath DramaShortsStudio-Portable-Windows-x64.zip
+        run: |
+          Compress-Archive -Path dist/DramaShortsStudio -DestinationPath DramaShortsStudio-Portable-Windows-x64.zip
 
       - name: Upload portable ZIP
         uses: actions/upload-artifact@v4
