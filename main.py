@@ -1,124 +1,302 @@
-import sys, os, subprocess, shutil, cv2, tempfile
-from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QPushButton,QLabel,QFileDialog,QSlider,QComboBox,QLineEdit,QProgressBar,QMessageBox,QGroupBox,QFormLayout,QCheckBox)
+import os
+import sys
+import shutil
+import subprocess
+import cv2
+
 from PySide6.QtCore import Qt, QThread, Signal, QTimer
 from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QPushButton, QLabel, QFileDialog, QSlider, QProgressBar,
+    QMessageBox, QGroupBox, QFormLayout
+)
 
-APP_NAME = 'DramaShorts Studio'
+APP_NAME = "Drama Shorts Studio"
+OUTPUT_WIDTH = 1080
+OUTPUT_HEIGHT = 1920
+
 
 def ffmpeg_path():
-    # In a PyInstaller portable build, FFmpeg is bundled beside the app's internal files.
-    base = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
-    bundled = os.path.join(base, 'ffmpeg.exe' if os.name == 'nt' else 'ffmpeg')
-    if os.path.isfile(bundled):
-        return bundled
-    return shutil.which('ffmpeg')
+    candidates = []
+    if hasattr(sys, "_MEIPASS"):
+        candidates.append(os.path.join(sys._MEIPASS, "ffmpeg.exe" if os.name == "nt" else "ffmpeg"))
+    app_dir = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
+    candidates.append(os.path.join(app_dir, "ffmpeg.exe" if os.name == "nt" else "ffmpeg"))
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            return candidate
+    return shutil.which("ffmpeg")
+
 
 class ExportWorker(QThread):
     progress = Signal(int)
+    status = Signal(str)
     done = Signal(str)
     failed = Signal(str)
-    def __init__(self, src, dst, start, end, mode, subtitle):
-        super().__init__(); self.src=src; self.dst=dst; self.start=start; self.end=end; self.mode=mode; self.subtitle=subtitle
+
+    def __init__(self, source, destination, duration):
+        super().__init__()
+        self.source = source
+        self.destination = destination
+        self.duration = max(0.0, float(duration))
+
     def run(self):
-        ff=ffmpeg_path()
-        if not ff:
-            self.failed.emit('FFmpeg পাওয়া যায়নি। FFmpeg ইনস্টল করে PATH-এ যোগ করুন।'); return
-        cap=cv2.VideoCapture(self.src)
-        if not cap.isOpened(): self.failed.emit('ভিডিও খোলা যাচ্ছে না।'); return
-        fps=cap.get(cv2.CAP_PROP_FPS) or 25
-        width=int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)); height=int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        duration=cap.get(cv2.CAP_PROP_FRAME_COUNT)/fps
-        start=max(0,min(self.start,duration)); end=max(start+0.2,min(self.end,duration))
-        tmp=os.path.join(tempfile.gettempdir(),f'drama_shorts_{os.getpid()}_{id(self)}.mp4')
-        out=cv2.VideoWriter(tmp,cv2.VideoWriter_fourcc(*'mp4v'),fps,(1080,1920))
-        face=cv2.CascadeClassifier(cv2.data.haarcascades+'haarcascade_frontalface_default.xml')
-        cap.set(cv2.CAP_PROP_POS_MSEC,start*1000); total=max(1,int((end-start)*fps)); idx=0
+        ffmpeg = ffmpeg_path()
+        if not ffmpeg:
+            self.failed.emit("FFmpeg was not found. Please rebuild the portable application.")
+            return
+
+        # Fit the complete original picture over a blurred, full-screen background.
+        # This keeps the entire frame visible instead of cutting off the sides.
+        video_filter = (
+            "[0:v]split=2[background][foreground];"
+            "[background]scale=1080:1920:force_original_aspect_ratio=increase,"
+            "crop=1080:1920,boxblur=24:12[background_blur];"
+            "[foreground]scale=1080:1920:force_original_aspect_ratio=decrease[foreground_fit];"
+            "[background_blur][foreground_fit]overlay=(W-w)/2:(H-h)/2,"
+            "setsar=1,format=yuv420p[video_out]"
+        )
+
+        command = [
+            ffmpeg, "-hide_banner", "-y", "-i", self.source,
+            "-filter_complex", video_filter,
+            "-map", "[video_out]", "-map", "0:a?",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart",
+            "-progress", "pipe:1", "-nostats",
+            self.destination
+        ]
+
+        self.status.emit("Preparing full-length vertical export...")
         try:
-            while idx<total:
-                ok,frame=cap.read()
-                if not ok: break
-                gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
-                faces=face.detectMultiScale(gray,1.15,5,minSize=(35,35))
-                # Keep both visible when two faces are detected; otherwise center on the detected face.
-                if len(faces)>=2:
-                    xs=[x for x,y,w,h in faces]; rs=[x+w for x,y,w,h in faces]
-                    cx=(min(xs)+max(rs))/2
-                    boxw=min(width,max(int((max(rs)-min(xs))*1.7),int(height*9/16)))
-                elif len(faces)==1:
-                    x,y,w,h=faces[0]; cx=x+w/2
-                    boxw=min(width,max(int(height*9/16),int(w*4.2)))
-                else:
-                    cx=width/2; boxw=min(width,int(height*9/16))
-                boxh=int(boxw*16/9)
-                if boxh>height:
-                    boxh=height; boxw=int(height*9/16)
-                left=max(0,min(width-boxw,int(cx-boxw/2))); top=max(0,min(height-boxh,int(height/2-boxh/2)))
-                crop=frame[top:top+boxh,left:left+boxw]
-                if crop.size==0: crop=frame
-                portrait=cv2.resize(crop,(1080,1920),interpolation=cv2.INTER_AREA)
-                out.write(portrait); idx+=1
-                if idx%max(1,total//100)==0: self.progress.emit(min(95,int(idx*95/total)))
-        finally:
-            cap.release(); out.release()
-        # Re-encode to H.264 with original audio segment.
-        cmd=[ff,'-y','-i',tmp,'-ss',str(start),'-i',self.src,'-t',str(end-start),'-map','0:v:0','-map','1:a?','-c:v','libx264','-preset','veryfast','-crf','20','-c:a','aac','-shortest','-movflags','+faststart',self.dst]
-        try:
-            p=subprocess.run(cmd,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
-            if p.returncode: self.failed.emit('Export ব্যর্থ: '+p.stderr[-900:]); return
-        except Exception as e: self.failed.emit(str(e)); return
-        try: os.remove(tmp)
-        except: pass
-        self.progress.emit(100); self.done.emit(self.dst)
+            process = subprocess.Popen(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1
+            )
+            last_error_lines = []
+            for raw_line in process.stdout:
+                line = raw_line.strip()
+                if line.startswith("out_time=") and self.duration > 0:
+                    stamp = line.split("=", 1)[1]
+                    try:
+                        hours, minutes, seconds = stamp.split(":")
+                        elapsed = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+                        percent = min(99, max(0, int(elapsed * 100 / self.duration)))
+                        self.progress.emit(percent)
+                        self.status.emit("Exporting full video... {}%".format(percent))
+                    except (ValueError, TypeError):
+                        pass
+                elif line.startswith("progress=end"):
+                    self.progress.emit(100)
+                elif line and not line.startswith(("frame=", "fps=", "bitrate=", "total_size=", "out_time_ms=", "speed=")):
+                    last_error_lines.append(line)
+                    last_error_lines = last_error_lines[-18:]
+
+            return_code = process.wait()
+            if return_code != 0:
+                details = "\n".join(last_error_lines[-12:])
+                self.failed.emit("Export failed. FFmpeg details:\n" + (details or "Unknown FFmpeg error."))
+                return
+
+            if not os.path.isfile(self.destination) or os.path.getsize(self.destination) == 0:
+                self.failed.emit("Export failed: the output file was not created.")
+                return
+
+            self.progress.emit(100)
+            self.done.emit(self.destination)
+
+        except Exception as error:
+            self.failed.emit("Export failed: {}".format(error))
+
 
 class MainWindow(QMainWindow):
     def __init__(self):
-        super().__init__(); self.setWindowTitle(APP_NAME+' | Windows MVP'); self.resize(1100,720); self.src=''; self.duration=0; self.worker=None
-        root=QWidget(); self.setCentralWidget(root); layout=QVBoxLayout(root)
-        header=QLabel('DRAMASHORTS STUDIO'); header.setStyleSheet('font-size:24px;font-weight:800;color:#f5f5f5;padding:12px;')
-        sub=QLabel('Drama → Reels & Shorts  |  Vertical 9:16 Editor  |  Portable build'); sub.setStyleSheet('color:#aaa;padding-left:14px;')
-        layout.addWidget(header); layout.addWidget(sub)
-        top=QHBoxLayout(); self.file_label=QLabel('কোনো ভিডিও নির্বাচন করা হয়নি'); self.file_label.setStyleSheet('color:#ddd;padding:8px;')
-        b=QPushButton('＋ ভিডিও Import'); b.clicked.connect(self.open_video); top.addWidget(b); top.addWidget(self.file_label,1); layout.addLayout(top)
-        mid=QHBoxLayout(); self.preview=QLabel('ভিডিও Preview'); self.preview.setAlignment(Qt.AlignCenter); self.preview.setMinimumSize(340,500); self.preview.setStyleSheet('background:#101010;color:#888;border:1px solid #333;')
-        mid.addWidget(self.preview,1)
-        settings=QGroupBox('ক্লিপ ও Export সেটিংস'); settings.setStyleSheet('QGroupBox{color:#eee;font-weight:bold;border:1px solid #444;margin-top:10px;padding:12px;} QLabel{color:#ddd;}')
-        form=QFormLayout(settings)
-        self.start=QLineEdit('0'); self.end=QLineEdit('30'); self.mode=QComboBox(); self.mode.addItems(['Auto Face Reframe','Keep Two Actors Together','Center Crop'])
-        self.subtitle=QComboBox(); self.subtitle.addItems(['No Subtitle (Default)','English Subtitle (SRT import - next version)']); self.subtitle.setCurrentIndex(0)
-        self.aspect=QLabel('1080 × 1920  |  9:16'); form.addRow('শুরুর সময় (সেকেন্ড)',self.start); form.addRow('শেষ সময় (সেকেন্ড)',self.end); form.addRow('Reframe Mode',self.mode); form.addRow('Subtitle',self.subtitle); form.addRow('Output',self.aspect)
-        self.note=QLabel('ক্লিপের Start/End আপনি নির্ধারণ করবেন। দুইজনের মুখ শনাক্ত হলে একই Vertical ফ্রেমে রাখার চেষ্টা করবে। Auto highlight selection ও English SRT পরবর্তী সংস্করণে আসবে।'); self.note.setWordWrap(True); self.note.setStyleSheet('color:#aaa;')
-        form.addRow(self.note); mid.addWidget(settings,1); layout.addLayout(mid)
-        self.slider=QSlider(Qt.Horizontal); self.slider.setRange(0,1000); self.slider.valueChanged.connect(self.seek); layout.addWidget(self.slider)
-        actions=QHBoxLayout(); self.export_btn=QPushButton('Export MP4'); self.export_btn.clicked.connect(self.export); self.export_btn.setEnabled(False); actions.addWidget(self.export_btn)
-        self.status=QLabel('প্রস্তুত'); self.status.setStyleSheet('color:#bbb;'); actions.addWidget(self.status,1); layout.addLayout(actions)
-        self.progress=QProgressBar(); self.progress.setValue(0); layout.addWidget(self.progress)
-        self.setStyleSheet('QMainWindow{background:#181818;} QPushButton{background:#292929;color:white;padding:10px 16px;border:1px solid #555;border-radius:5px;} QPushButton:hover{background:#3b3b3b;} QLineEdit,QComboBox{background:#222;color:white;padding:7px;border:1px solid #555;}')
-        self.timer=QTimer(); self.timer.timeout.connect(self.update_preview); self.timer.start(700)
-    def open_video(self):
-        path,_=QFileDialog.getOpenFileName(self,'ভিডিও নির্বাচন করুন','','Videos (*.mp4 *.mov *.mkv *.avi)')
-        if not path:return
-        self.src=path; cap=cv2.VideoCapture(path); fps=cap.get(cv2.CAP_PROP_FPS) or 25; self.duration=cap.get(cv2.CAP_PROP_FRAME_COUNT)/fps; cap.release()
-        self.file_label.setText(os.path.basename(path)); self.end.setText(str(round(min(self.duration,30),2))); self.export_btn.setEnabled(True); self.status.setText(f'ভিডিও লোড হয়েছে • {self.duration:.1f} সেকেন্ড')
-        self.update_preview()
-    def seek(self): self.update_preview()
-    def update_preview(self):
-        if not self.src:return
-        cap=cv2.VideoCapture(self.src); pos=(self.slider.value()/1000)*max(0,self.duration-0.1); cap.set(cv2.CAP_PROP_POS_MSEC,pos*1000); ok,frame=cap.read(); cap.release()
-        if ok:
-            h,w=frame.shape[:2]; rgb=cv2.cvtColor(frame,cv2.COLOR_BGR2RGB); img=QImage(rgb.data,w,h,3*w,QImage.Format_RGB888)
-            self.preview.setPixmap(QPixmap.fromImage(img).scaled(self.preview.size(),Qt.KeepAspectRatio,Qt.SmoothTransformation))
-    def export(self):
-        if not self.src:return
-        try: a=float(self.start.text()); b=float(self.end.text())
-        except: QMessageBox.warning(self,'ভুল ইনপুট','শুরু ও শেষের সময় সংখ্যায় লিখুন।'); return
-        if a<0 or b<=a or b>self.duration+0.1: QMessageBox.warning(self,'ভুল সময়','ক্লিপের সময়সীমা সঠিক নয়।'); return
-        dst,_=QFileDialog.getSaveFileName(self,'MP4 Export করুন',os.path.splitext(self.src)[0]+'_short.mp4','MP4 Video (*.mp4)')
-        if not dst:return
-        if not dst.lower().endswith('.mp4'):dst+='.mp4'
-        self.export_btn.setEnabled(False); self.progress.setValue(0); self.status.setText('ভিডিও প্রসেস হচ্ছে...')
-        self.worker=ExportWorker(self.src,dst,a,b,self.mode.currentIndex(),self.subtitle.currentIndex()); self.worker.progress.connect(self.progress.setValue); self.worker.done.connect(self.finished); self.worker.failed.connect(self.error); self.worker.start()
-    def finished(self,path): self.export_btn.setEnabled(True); self.status.setText('Export সম্পন্ন: '+path); QMessageBox.information(self,'সম্পন্ন','ভিডিও Export হয়েছে:\n'+path)
-    def error(self,msg): self.export_btn.setEnabled(True); self.status.setText('Export ব্যর্থ'); QMessageBox.critical(self,'সমস্যা',msg)
+        super().__init__()
+        self.setWindowTitle(APP_NAME)
+        self.resize(1100, 720)
+        self.source = ""
+        self.duration = 0.0
+        self.worker = None
 
-if __name__=='__main__':
-    app=QApplication(sys.argv); w=MainWindow(); w.show(); sys.exit(app.exec())
+        root = QWidget()
+        self.setCentralWidget(root)
+        layout = QVBoxLayout(root)
+
+        header = QLabel("DRAMA SHORTS STUDIO")
+        header.setStyleSheet("font-size: 25px; font-weight: 800; color: #f5f5f5; padding: 12px;")
+        subtitle = QLabel("Full-Length Video to Reels & Shorts | Vertical 9:16 Export")
+        subtitle.setStyleSheet("color: #aaa; padding-left: 14px;")
+        layout.addWidget(header)
+        layout.addWidget(subtitle)
+
+        file_row = QHBoxLayout()
+        import_button = QPushButton("Import Video")
+        import_button.clicked.connect(self.open_video)
+        self.file_label = QLabel("No video selected")
+        self.file_label.setStyleSheet("color: #ddd; padding: 8px;")
+        file_row.addWidget(import_button)
+        file_row.addWidget(self.file_label, 1)
+        layout.addLayout(file_row)
+
+        middle = QHBoxLayout()
+        self.preview = QLabel("Video Preview")
+        self.preview.setAlignment(Qt.AlignCenter)
+        self.preview.setMinimumSize(340, 500)
+        self.preview.setStyleSheet("background: #101010; color: #888; border: 1px solid #333;")
+        middle.addWidget(self.preview, 1)
+
+        settings = QGroupBox("Export Settings")
+        settings.setStyleSheet(
+            "QGroupBox{color:#eee;font-weight:bold;border:1px solid #444;margin-top:10px;padding:12px;}"
+            "QLabel{color:#ddd;}"
+        )
+        form = QFormLayout(settings)
+        self.duration_label = QLabel("Import a video to detect its duration")
+        self.aspect_label = QLabel("1080 x 1920 | 9:16")
+        self.processing_label = QLabel("Full video | No cutting | No trimming")
+        self.processing_label.setWordWrap(True)
+        form.addRow("Video Duration", self.duration_label)
+        form.addRow("Output Resolution", self.aspect_label)
+        form.addRow("Processing", self.processing_label)
+
+        note = QLabel(
+            "The complete video will be converted. The original picture stays fully visible "
+            "over a blurred vertical background. Original audio is preserved when available."
+        )
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #aaa;")
+        form.addRow(note)
+        middle.addWidget(settings, 1)
+        layout.addLayout(middle)
+
+        self.slider = QSlider(Qt.Horizontal)
+        self.slider.setRange(0, 1000)
+        self.slider.valueChanged.connect(self.update_preview)
+        layout.addWidget(self.slider)
+
+        action_row = QHBoxLayout()
+        self.export_button = QPushButton("Export Full Video")
+        self.export_button.clicked.connect(self.export_video)
+        self.export_button.setEnabled(False)
+        action_row.addWidget(self.export_button)
+
+        self.status_label = QLabel("Ready")
+        self.status_label.setStyleSheet("color: #bbb;")
+        action_row.addWidget(self.status_label, 1)
+        layout.addLayout(action_row)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setValue(0)
+        layout.addWidget(self.progress_bar)
+
+        self.setStyleSheet(
+            "QMainWindow{background:#181818;}"
+            "QPushButton{background:#292929;color:white;padding:10px 16px;border:1px solid #555;border-radius:5px;}"
+            "QPushButton:hover{background:#3b3b3b;}"
+        )
+
+    def open_video(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select Video", "", "Videos (*.mp4 *.mov *.mkv *.avi *.webm)"
+        )
+        if not path:
+            return
+
+        capture = cv2.VideoCapture(path)
+        if not capture.isOpened():
+            QMessageBox.warning(self, "Video Error", "The selected video could not be opened.")
+            return
+
+        fps = capture.get(cv2.CAP_PROP_FPS) or 25.0
+        frame_count = capture.get(cv2.CAP_PROP_FRAME_COUNT)
+        self.duration = frame_count / fps if fps > 0 and frame_count > 0 else 0.0
+        capture.release()
+
+        if self.duration <= 0:
+            QMessageBox.warning(self, "Video Error", "Could not detect the video duration.")
+            return
+
+        self.source = path
+        self.file_label.setText(os.path.basename(path))
+        self.duration_label.setText("{} ({:.1f} minutes)".format(
+            self.format_time(self.duration), self.duration / 60
+        ))
+        self.export_button.setEnabled(True)
+        self.status_label.setText("Video loaded. Full-length export is ready.")
+        self.slider.setValue(0)
+        self.update_preview()
+
+    @staticmethod
+    def format_time(seconds):
+        seconds = int(max(0, seconds))
+        hours, remainder = divmod(seconds, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        return "{:02d}:{:02d}:{:02d}".format(hours, minutes, seconds)
+
+    def update_preview(self):
+        if not self.source or self.duration <= 0:
+            return
+        capture = cv2.VideoCapture(self.source)
+        position = (self.slider.value() / 1000.0) * max(0, self.duration - 0.1)
+        capture.set(cv2.CAP_PROP_POS_MSEC, position * 1000)
+        ok, frame = capture.read()
+        capture.release()
+        if ok:
+            height, width = frame.shape[:2]
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            image = QImage(rgb.data, width, height, 3 * width, QImage.Format_RGB888)
+            self.preview.setPixmap(
+                QPixmap.fromImage(image).scaled(
+                    self.preview.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation
+                )
+            )
+
+    def export_video(self):
+        if not self.source:
+            return
+
+        destination, _ = QFileDialog.getSaveFileName(
+            self, "Save Vertical Video",
+            os.path.splitext(self.source)[0] + "_vertical.mp4",
+            "MP4 Video (*.mp4)"
+        )
+        if not destination:
+            return
+        if not destination.lower().endswith(".mp4"):
+            destination += ".mp4"
+
+        self.export_button.setEnabled(False)
+        self.progress_bar.setValue(0)
+        self.status_label.setText("Starting full-length export...")
+
+        self.worker = ExportWorker(self.source, destination, self.duration)
+        self.worker.progress.connect(self.progress_bar.setValue)
+        self.worker.status.connect(self.status_label.setText)
+        self.worker.done.connect(self.export_finished)
+        self.worker.failed.connect(self.export_failed)
+        self.worker.start()
+
+    def export_finished(self, path):
+        self.export_button.setEnabled(True)
+        self.status_label.setText("Export completed successfully.")
+        QMessageBox.information(self, "Export Complete", "Video saved successfully:\n{}".format(path))
+
+    def export_failed(self, message):
+        self.export_button.setEnabled(True)
+        self.status_label.setText("Export failed.")
+        QMessageBox.critical(self, "Export Error", message)
+
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    window = MainWindow()
+    window.show()
+    sys.exit(app.exec())
