@@ -100,15 +100,15 @@ class ExportWorker(QThread):
             self.failed.emit("FFmpeg was not found. Please rebuild the portable application.")
             return
 
-        # Mild background blur; the full original frame remains visible in front.
-        # Mild sharpening and color adjustment improve perceived clarity without heavy filters.
+        # Fill the complete 9:16 canvas with the source video itself.
+        # Cropping is intentional; no duplicate or blurred background is added.
+        # Apply moderate restoration filters for older/noisy footage.
         video_filter = (
-            "[0:v]split=2[background][foreground];"
-            "[background]scale=1080:1920:force_original_aspect_ratio=increase,"
-            "crop=1080:1920,boxblur=8:1[background_soft];"
-            "[foreground]scale=1080:1920:force_original_aspect_ratio=decrease,"
-            "unsharp=3:3:0.25:3:3:0.0,eq=contrast=1.03:saturation=1.04[foreground_clean];"
-            "[background_soft][foreground_clean]overlay=(W-w)/2:(H-h)/2,"
+            "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,"
+            "crop=1080:1920,"
+            "hqdn3d=1.5:1.5:6:6,"
+            "unsharp=5:5:0.45:3:3:0.0,"
+            "eq=contrast=1.04:saturation=1.06:brightness=0.0,"
             "setsar=1,format=yuv420p[video_out]"
         )
 
@@ -200,9 +200,9 @@ class MainWindow(QMainWindow):
         form.addRow("Processing", self.processing_label)
 
         note = QLabel(
-            "The complete video will be converted. The full original picture stays visible "
-            "over a lightly blurred vertical background. Mild clarity and color enhancement "
-            "are applied. Original audio is preserved when available."
+            "The complete video fills the 9:16 frame. Cropping is used naturally; no blurred "
+            "or duplicated background is added. Mild noise reduction, sharpening and color "
+            "enhancement are applied. Original audio is preserved when available."
         )
         note.setWordWrap(True)
         note.setStyleSheet("color: #aaa;")
