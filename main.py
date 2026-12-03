@@ -4,7 +4,7 @@ import shutil
 import subprocess
 import cv2
 
-from PySide6.QtCore import Qt, QThread, Signal, QTimer
+from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -41,80 +41,112 @@ class ExportWorker(QThread):
         self.destination = destination
         self.duration = max(0.0, float(duration))
 
+    def available_encoders(self, ffmpeg):
+        try:
+            result = subprocess.run(
+                [ffmpeg, "-hide_banner", "-encoders"],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace", timeout=20
+            )
+            return result.stdout
+        except Exception:
+            return ""
+
+    def run_encoder(self, ffmpeg, encoder, encoder_args, video_filter):
+        command = [
+            ffmpeg, "-hide_banner", "-y", "-i", self.source,
+            "-filter_complex", video_filter,
+            "-map", "[video_out]", "-map", "0:a?",
+            "-c:v", encoder
+        ] + encoder_args + [
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "160k",
+            "-movflags", "+faststart",
+            "-progress", "pipe:1", "-nostats",
+            self.destination
+        ]
+
+        process = subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace", bufsize=1
+        )
+        error_lines = []
+        for raw_line in process.stdout:
+            line = raw_line.strip()
+            if line.startswith("out_time=") and self.duration > 0:
+                stamp = line.split("=", 1)[1]
+                try:
+                    hours, minutes, seconds = stamp.split(":")
+                    elapsed = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+                    percent = min(99, max(0, int(elapsed * 100 / self.duration)))
+                    self.progress.emit(percent)
+                    self.status.emit("Exporting full video... {}%".format(percent))
+                except (ValueError, TypeError):
+                    pass
+            elif line.startswith("progress=end"):
+                self.progress.emit(100)
+            elif line and not line.startswith((
+                "frame=", "fps=", "bitrate=", "total_size=",
+                "out_time_ms=", "speed="
+            )):
+                error_lines.append(line)
+                error_lines = error_lines[-20:]
+
+        return process.wait(), "\n".join(error_lines[-14:])
+
     def run(self):
         ffmpeg = ffmpeg_path()
         if not ffmpeg:
             self.failed.emit("FFmpeg was not found. Please rebuild the portable application.")
             return
 
-        # Fit the complete original picture over a blurred, full-screen background.
-        # This keeps the entire frame visible instead of cutting off the sides.
+        # Mild background blur; the full original frame remains visible in front.
+        # Mild sharpening and color adjustment improve perceived clarity without heavy filters.
         video_filter = (
             "[0:v]split=2[background][foreground];"
             "[background]scale=1080:1920:force_original_aspect_ratio=increase,"
-            "crop=1080:1920,boxblur=24:12[background_blur];"
-            "[foreground]scale=1080:1920:force_original_aspect_ratio=decrease[foreground_fit];"
-            "[background_blur][foreground_fit]overlay=(W-w)/2:(H-h)/2,"
+            "crop=1080:1920,boxblur=8:1[background_soft];"
+            "[foreground]scale=1080:1920:force_original_aspect_ratio=decrease,"
+            "unsharp=3:3:0.25:3:3:0.0,eq=contrast=1.03:saturation=1.04[foreground_clean];"
+            "[background_soft][foreground_clean]overlay=(W-w)/2:(H-h)/2,"
             "setsar=1,format=yuv420p[video_out]"
         )
 
-        command = [
-            ffmpeg, "-hide_banner", "-y", "-i", self.source,
-            "-filter_complex", video_filter,
-            "-map", "[video_out]", "-map", "0:a?",
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k",
-            "-movflags", "+faststart",
-            "-progress", "pipe:1", "-nostats",
-            self.destination
-        ]
+        self.status.emit("Checking available video acceleration...")
+        encoder_list = self.available_encoders(ffmpeg)
+        hardware_options = []
+        if "h264_nvenc" in encoder_list:
+            hardware_options.append(("h264_nvenc", ["-preset", "p1", "-cq", "23", "-b:v", "0"]))
+        if "h264_qsv" in encoder_list:
+            hardware_options.append(("h264_qsv", ["-preset", "veryfast", "-global_quality", "24"]))
+        if "h264_amf" in encoder_list:
+            hardware_options.append(("h264_amf", ["-quality", "speed", "-rc", "cqp", "-qp_i", "23", "-qp_p", "23"]))
 
-        self.status.emit("Preparing full-length vertical export...")
-        try:
-            process = subprocess.Popen(
-                command,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1
-            )
-            last_error_lines = []
-            for raw_line in process.stdout:
-                line = raw_line.strip()
-                if line.startswith("out_time=") and self.duration > 0:
-                    stamp = line.split("=", 1)[1]
-                    try:
-                        hours, minutes, seconds = stamp.split(":")
-                        elapsed = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
-                        percent = min(99, max(0, int(elapsed * 100 / self.duration)))
-                        self.progress.emit(percent)
-                        self.status.emit("Exporting full video... {}%".format(percent))
-                    except (ValueError, TypeError):
-                        pass
-                elif line.startswith("progress=end"):
+        attempts = hardware_options + [("libx264", ["-preset", "ultrafast", "-crf", "23"])]
+        last_error = ""
+        for encoder, args in attempts:
+            self.status.emit("Exporting with {}...".format(encoder))
+            try:
+                return_code, details = self.run_encoder(ffmpeg, encoder, args, video_filter)
+                if return_code == 0 and os.path.isfile(self.destination) and os.path.getsize(self.destination) > 0:
                     self.progress.emit(100)
-                elif line and not line.startswith(("frame=", "fps=", "bitrate=", "total_size=", "out_time_ms=", "speed=")):
-                    last_error_lines.append(line)
-                    last_error_lines = last_error_lines[-18:]
+                    self.done.emit(self.destination)
+                    return
+                last_error = details or "Encoder returned an error."
+                if os.path.exists(self.destination):
+                    try:
+                        os.remove(self.destination)
+                    except OSError:
+                        pass
+            except Exception as error:
+                last_error = str(error)
+                if os.path.exists(self.destination):
+                    try:
+                        os.remove(self.destination)
+                    except OSError:
+                        pass
 
-            return_code = process.wait()
-            if return_code != 0:
-                details = "\n".join(last_error_lines[-12:])
-                self.failed.emit("Export failed. FFmpeg details:\n" + (details or "Unknown FFmpeg error."))
-                return
-
-            if not os.path.isfile(self.destination) or os.path.getsize(self.destination) == 0:
-                self.failed.emit("Export failed: the output file was not created.")
-                return
-
-            self.progress.emit(100)
-            self.done.emit(self.destination)
-
-        except Exception as error:
-            self.failed.emit("Export failed: {}".format(error))
+        self.failed.emit("Export failed. Details:\n" + (last_error or "Unknown FFmpeg error."))
 
 
 class MainWindow(QMainWindow):
@@ -168,8 +200,9 @@ class MainWindow(QMainWindow):
         form.addRow("Processing", self.processing_label)
 
         note = QLabel(
-            "The complete video will be converted. The original picture stays fully visible "
-            "over a blurred vertical background. Original audio is preserved when available."
+            "The complete video will be converted. The full original picture stays visible "
+            "over a lightly blurred vertical background. Mild clarity and color enhancement "
+            "are applied. Original audio is preserved when available."
         )
         note.setWordWrap(True)
         note.setStyleSheet("color: #aaa;")
