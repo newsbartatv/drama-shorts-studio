@@ -29,7 +29,7 @@ jobs:
         run: python -c "import imageio_ffmpeg,shutil; shutil.copy2(imageio_ffmpeg.get_ffmpeg_exe(), 'ffmpeg.exe')"
 
       - name: Build portable folder
-        python -m PyInstaller --noconfirm --clean --onedir --name DramaShortsStudio --add-binary "ffmpeg.exe;." --collect-all numpy --collect-all cv2 --collect-all PySide6 main.py
+        run: python -m PyInstaller --noconfirm --clean --onedir --name DramaShortsStudio --add-binary "ffmpeg.exe;." --collect-all numpy --collect-all cv2 --collect-all PySide6 main.py
 
       - name: Create portable ZIP
         shell: pwsh
