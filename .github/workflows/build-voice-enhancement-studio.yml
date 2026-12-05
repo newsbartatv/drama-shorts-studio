@@ -1,0 +1,35 @@
+name: Build AI Voice Enhancement Studio (Windows Portable)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r voice_enhancement_studio/requirements.txt
+      - name: Build portable application
+        run: |
+          pyinstaller --noconfirm --clean --windowed --onefile --name AI-Voice-Enhancement-Studio --collect-all noisereduce --collect-all sounddevice --collect-all soundfile --collect-all scipy --collect-all imageio_ffmpeg voice_enhancement_studio/main.py
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path package | Out-Null
+          Copy-Item dist/AI-Voice-Enhancement-Studio.exe package/
+          Copy-Item voice_enhancement_studio/README.md package/
+          Compress-Archive -Path package/* -DestinationPath AI-Voice-Enhancement-Studio-Portable-Windows-x64.zip -Force
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AI-Voice-Enhancement-Studio-Portable-Windows-x64
+          path: AI-Voice-Enhancement-Studio-Portable-Windows-x64.zip
+          if-no-files-found: error
