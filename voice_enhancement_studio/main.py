@@ -48,7 +48,13 @@ def process_voice(audio, sr, profile, strength, noise_level):
     x = audio.astype(np.float32, copy=True)
     # Conservative spectral noise reduction; all processing is local and CPU-based.
     amount = max(0.05, min(0.95, noise_level / 100.0))
-    cleaned = nr.reduce_noise(y=x.T, sr=sr, stationary=True, prop_decrease=amount, n_fft=1024, hop_length=256, channel_axis=0).T
+    # noisereduce 3.x processes a single channel per call; process each channel separately.
+    cleaned = np.empty_like(x, dtype=np.float32)
+    for channel in range(x.shape[1]):
+        cleaned[:, channel] = nr.reduce_noise(
+            y=x[:, channel], sr=sr, stationary=True,
+            prop_decrease=amount, n_fft=1024, hop_length=256
+        ).astype(np.float32)
     # Gentle high-pass filter removes handling rumble and DC-like low frequencies.
     sos = signal.butter(2, 75, btype="highpass", fs=sr, output="sos")
     cleaned = signal.sosfilt(sos, cleaned, axis=0)
@@ -134,7 +140,9 @@ class MainWindow(QMainWindow):
         self.play_original_btn.clicked.connect(lambda: self.play(self.original))
         self.play_enhanced_btn = QPushButton("Play Enhanced")
         self.play_enhanced_btn.clicked.connect(lambda: self.play(self.enhanced))
-        for b in (self.record_btn, self.import_btn, self.play_original_btn, self.play_enhanced_btn):
+        self.stop_play_btn = QPushButton("■  Stop Playback")
+        self.stop_play_btn.clicked.connect(self.stop_playback)
+        for b in (self.record_btn, self.import_btn, self.play_original_btn, self.play_enhanced_btn, self.stop_play_btn):
             row.addWidget(b)
         layout.addLayout(row)
         self.status = QLabel("Ready. Connect a microphone or import an audio file.")
@@ -217,6 +225,13 @@ class MainWindow(QMainWindow):
         try:
             sd.stop()
             sd.play(audio, self.sr)
+            self.status.setText("Playing audio... Use Stop Playback to stop.")
+        except Exception as e:
+            QMessageBox.critical(self, "Playback Error", str(e))
+    def stop_playback(self):
+        try:
+            sd.stop()
+            self.status.setText("Playback stopped.")
         except Exception as e:
             QMessageBox.critical(self, "Playback Error", str(e))
     def enhance(self):
