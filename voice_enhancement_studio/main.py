@@ -48,7 +48,7 @@ def process_voice(audio, sr, profile, strength, noise_level):
     x = audio.astype(np.float32, copy=True)
     # Conservative spectral noise reduction; all processing is local and CPU-based.
     amount = max(0.05, min(0.95, noise_level / 100.0))
-    cleaned = nr.reduce_noise(y=x.T, sr=sr, stationary=True, prop_decrease=amount, n_fft=1024, hop_length=256).T
+    cleaned = nr.reduce_noise(y=x.T, sr=sr, stationary=True, prop_decrease=amount, n_fft=1024, hop_length=256, channel_axis=0).T
     # Gentle high-pass filter removes handling rumble and DC-like low frequencies.
     sos = signal.butter(2, 75, btype="highpass", fs=sr, output="sos")
     cleaned = signal.sosfilt(sos, cleaned, axis=0)
